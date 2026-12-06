@@ -1,0 +1,176 @@
+#![forbid(unsafe_code)]
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+
+use agentvcr::error::VcrError;
+use agentvcr::fault::{ErrorFault, FaultConfig};
+use agentvcr::record::RecordConfig;
+use agentvcr::replay::{ReplayConfig, ReplayMode};
+use agentvcr::{diff, inspect, record, replay, scrub};
+
+#[derive(Parser)]
+#[command(
+    name = "agentvcr",
+    version,
+    about = "Deterministic MCP stdio flight recorder, offline replayer, fault injector, and trajectory differ"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Record an MCP stdio session to a JSONL cassette with inline secret redaction
+    Record {
+        #[arg(short = 'o', long = "output")]
+        output: PathBuf,
+        #[arg(long = "no-redact")]
+        no_redact: bool,
+        #[arg(long = "redact-pattern")]
+        redact_patterns: Vec<String>,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Replay a recorded cassette offline as a stdio MCP server
+    Replay {
+        cassette: PathBuf,
+        #[arg(long = "mode", value_enum, default_value_t = ReplayMode::Strict)]
+        mode: ReplayMode,
+        #[arg(long = "fault-latency-ms")]
+        fault_latency_ms: Option<u64>,
+        #[arg(long = "fault-error")]
+        fault_errors: Vec<String>,
+        #[arg(long = "fault-drop")]
+        fault_drops: Vec<String>,
+        #[arg(long = "fault-corrupt")]
+        fault_corrupts: Vec<String>,
+        #[arg(long = "log")]
+        log: Option<PathBuf>,
+    },
+    /// Semantically diff two cassettes (exits 0 if equivalent, 1 on regression)
+    Diff {
+        base: PathBuf,
+        head: PathBuf,
+        #[arg(long = "json")]
+        json: bool,
+        #[arg(long = "latency-threshold-pct")]
+        latency_threshold_pct: Option<f64>,
+    },
+    /// Summarize frames, methods, tools, errors, latency, and redactions
+    Inspect {
+        cassette: PathBuf,
+        #[arg(long = "json")]
+        json: bool,
+    },
+    /// Re-run secret redaction over an existing cassette and verify 0 secrets remain
+    Scrub {
+        input: PathBuf,
+        #[arg(short = 'o', long = "output")]
+        output: PathBuf,
+        #[arg(long = "redact-pattern")]
+        redact_patterns: Vec<String>,
+    },
+}
+
+fn dispatch(cli: Cli) -> Result<ExitCode, VcrError> {
+    match cli.command {
+        Commands::Record {
+            output,
+            no_redact,
+            redact_patterns,
+            command,
+        } => {
+            let code = record::run(&RecordConfig {
+                output,
+                redact: !no_redact,
+                redact_patterns,
+                command,
+            })?;
+            Ok(ExitCode::from(code.clamp(0, 255) as u8))
+        }
+        Commands::Replay {
+            cassette,
+            mode,
+            fault_latency_ms,
+            fault_errors,
+            fault_drops,
+            fault_corrupts,
+            log,
+        } => {
+            let errors = fault_errors
+                .iter()
+                .map(|s| ErrorFault::parse(s))
+                .collect::<Result<Vec<_>, _>>()?;
+            replay::run(&ReplayConfig {
+                cassette,
+                mode,
+                faults: FaultConfig {
+                    latency_ms: fault_latency_ms,
+                    errors,
+                    drops: fault_drops,
+                    corrupts: fault_corrupts,
+                },
+                log,
+            })?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Diff {
+            base,
+            head,
+            json,
+            latency_threshold_pct,
+        } => {
+            let report = diff::run(&base, &head, latency_threshold_pct)?;
+            print_report(&report, json, diff::format_human)?;
+            Ok(if report.equivalent {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
+        Commands::Inspect { cassette, json } => {
+            let report = inspect::run(&cassette)?;
+            print_report(&report, json, inspect::format_human)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Scrub {
+            input,
+            output,
+            redact_patterns,
+        } => {
+            let r = scrub::run(&input, &output, &redact_patterns)?;
+            println!(
+                "Scrubbed {} frame(s): redacted {} secret(s) across {} frame(s); verified 0 remaining secrets.",
+                r.total_frames, r.secrets_redacted, r.frames_redacted
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn print_report<T: serde::Serialize>(
+    r: &T,
+    json: bool,
+    human: fn(&T) -> String,
+) -> Result<(), VcrError> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(r)?);
+    } else {
+        print!("{}", human(r));
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match dispatch(Cli::parse()) {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("agentvcr: {err}");
+            ExitCode::from(2)
+        }
+    }
+}

@@ -1,0 +1,24 @@
+[package]
+name = "agentvcr"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Deterministic MCP stdio flight recorder, <5ms offline replayer, fault injector, secret redactor, and semantic trajectory differ"
+license = "MIT"
+authors = ["Brixton Pham <117471232+brixtonpham@users.noreply.github.com>"]
+repository = "https://github.com/brixtonpham/agentvcr"
+keywords = ["mcp", "vcr", "testing", "agents", "json-rpc"]
+categories = ["command-line-utilities", "development-tools::testing"]
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "s"

@@ -1,0 +1,22 @@
+[tools]
+rust = "latest"
+
+[tasks.fmt]
+description = "Check Rust formatting"
+run = "cargo fmt --check"
+
+[tasks.lint]
+description = "Run clippy with warnings denied"
+run = "cargo clippy --all-targets -- -D warnings"
+
+[tasks.test]
+description = "Run unit and integration tests"
+run = "cargo test"
+
+[tasks.check]
+description = "Run fmt, clippy, and tests"
+depends = ["fmt", "lint", "test"]
+
+[tasks.guard]
+description = "Check tracked files for attribution markers"
+run = "bash scripts/attribution-guard.sh files"

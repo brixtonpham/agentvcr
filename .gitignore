@@ -1,0 +1,4 @@
+/target
+*.jsonl
+!tests/fixtures/*.jsonl
+.DS_Store
