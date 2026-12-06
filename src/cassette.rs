@@ -44,6 +44,7 @@ pub fn pair_steps(frames: &[Frame]) -> (Vec<Value>, Vec<PairedStep>) {
     let mut steps: Vec<PairedStep> = Vec::new();
     let mut pending: HashMap<String, VecDeque<usize>> = HashMap::new();
     let mut last_responded: Option<usize> = None;
+
     for f in frames {
         match f.dir {
             Direction::C2s => {
@@ -64,14 +65,16 @@ pub fn pair_steps(frames: &[Frame]) -> (Vec<Value>, Vec<PairedStep>) {
                 }
             }
             Direction::S2c => {
-                if let Some(id) = rpc_id(&f.msg) {
+                let id = rpc_id(&f.msg);
+                let method = rpc_method(&f.msg);
+                if let (Some(id), None) = (id, method) {
                     if let Some(idx) = pending.get_mut(&id_key(id)).and_then(VecDeque::pop_front) {
                         steps[idx].notifications.append(&mut pending_notifs);
-                        steps[idx].error = f.msg.get("error").filter(|v| !v.is_null()).cloned();
+                        steps[idx].error = extract_error(&f.msg);
                         steps[idx].response = Some(f.msg.clone());
                         last_responded = Some(idx);
                     }
-                } else if rpc_method(&f.msg).is_some() {
+                } else if id.is_none() && method.is_some() {
                     if steps.is_empty() {
                         leading.push(f.msg.clone());
                     } else {
@@ -159,8 +162,22 @@ pub fn normalized_params(msg: &Value) -> Option<Value> {
     msg.get("params").filter(|v| !v.is_null()).cloned()
 }
 
+pub fn extract_error(msg: &Value) -> Option<Value> {
+    if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
+        return Some(err.clone());
+    }
+    if msg.pointer("/result/isError") == Some(&Value::Bool(true)) {
+        return Some(
+            msg.get("result")
+                .cloned()
+                .unwrap_or_else(|| json!({ "isError": true })),
+        );
+    }
+    None
+}
+
 pub fn has_error(msg: &Value) -> bool {
-    msg.get("error").is_some_and(|v| !v.is_null())
+    extract_error(msg).is_some()
 }
 
 pub fn percentile_u64(sorted: &[u64], pct: f64) -> Option<u64> {

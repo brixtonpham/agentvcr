@@ -185,7 +185,11 @@ pub fn format_human(r: &DiffReport) -> String {
         );
     }
     let ms = |v: Option<u64>| v.map_or("-".into(), |n| n.to_string());
-    let pct = |v: Option<f64>| v.map_or("n/a".into(), |d| format!("{d:+.1}%"));
+    let pct = |b: Option<u64>, h: Option<u64>, d: Option<f64>| match (b, h, d) {
+        (Some(0), Some(hv), None) if hv > 0 => "+inf%".into(),
+        (_, _, Some(v)) => format!("{v:+.1}%"),
+        _ => "n/a".into(),
+    };
     let verdict = if r.equivalent {
         "EQUIVALENT"
     } else {
@@ -196,10 +200,18 @@ pub fn format_human(r: &DiffReport) -> String {
         "Latency: p50 {}ms -> {}ms ({}) | p95 {}ms -> {}ms ({})\nResult: {verdict}",
         ms(r.latency.base_p50_ms),
         ms(r.latency.head_p50_ms),
-        pct(r.latency.p50_delta_pct),
+        pct(
+            r.latency.base_p50_ms,
+            r.latency.head_p50_ms,
+            r.latency.p50_delta_pct
+        ),
         ms(r.latency.base_p95_ms),
         ms(r.latency.head_p95_ms),
-        pct(r.latency.p95_delta_pct),
+        pct(
+            r.latency.base_p95_ms,
+            r.latency.head_p95_ms,
+            r.latency.p95_delta_pct
+        ),
     );
     out
 }
@@ -269,7 +281,8 @@ fn compute_latency(base: &[Frame], head: &[Frame], threshold_pct: Option<f64>) -
         delta_pct(base_p95_ms, head_p95_ms),
     );
     let regressed = threshold_pct.is_some_and(|l| {
-        p50_delta_pct.is_some_and(|d| d > l) || p95_delta_pct.is_some_and(|d| d > l)
+        exceeds_threshold(base_p50_ms, head_p50_ms, p50_delta_pct, l)
+            || exceeds_threshold(base_p95_ms, head_p95_ms, p95_delta_pct, l)
     });
     LatencyDelta {
         base_p50_ms,
@@ -280,6 +293,14 @@ fn compute_latency(base: &[Frame], head: &[Frame], threshold_pct: Option<f64>) -
         p95_delta_pct,
         threshold_pct,
         regressed,
+    }
+}
+
+fn exceeds_threshold(base: Option<u64>, head: Option<u64>, delta: Option<f64>, limit: f64) -> bool {
+    match (base, head, delta) {
+        (Some(0), Some(h), _) if h > 0 => true,
+        (_, _, Some(d)) => d > limit,
+        _ => false,
     }
 }
 

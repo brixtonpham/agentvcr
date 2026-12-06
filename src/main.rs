@@ -50,6 +50,8 @@ enum Commands {
         fault_corrupts: Vec<String>,
         #[arg(long = "log")]
         log: Option<PathBuf>,
+        #[arg(long = "no-redact")]
+        no_redact: bool,
     },
     /// Semantically diff two cassettes (exits 0 if equivalent, 1 on regression)
     Diff {
@@ -90,7 +92,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, VcrError> {
                 redact_patterns,
                 command,
             })?;
-            Ok(ExitCode::from(code.clamp(0, 255) as u8))
+            Ok(ExitCode::from(code))
         }
         Commands::Replay {
             cassette,
@@ -100,6 +102,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, VcrError> {
             fault_drops,
             fault_corrupts,
             log,
+            no_redact,
         } => {
             let errors = fault_errors
                 .iter()
@@ -115,6 +118,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, VcrError> {
                     corrupts: fault_corrupts,
                 },
                 log,
+                redact_log: !no_redact,
             })?;
             Ok(ExitCode::SUCCESS)
         }
@@ -124,6 +128,13 @@ fn dispatch(cli: Cli) -> Result<ExitCode, VcrError> {
             json,
             latency_threshold_pct,
         } => {
+            if let Some(pct) = latency_threshold_pct {
+                if !pct.is_finite() || pct < 0.0 {
+                    return Err(VcrError::InvalidArg(format!(
+                        "--latency-threshold-pct must be a finite non-negative number, got {pct}"
+                    )));
+                }
+            }
             let report = diff::run(&base, &head, latency_threshold_pct)?;
             print_report(&report, json, diff::format_human)?;
             Ok(if report.equivalent {

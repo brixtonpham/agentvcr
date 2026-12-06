@@ -1,14 +1,16 @@
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::cassette::{id_key, parse_wire_line, rpc_id, write_frame, Direction, Frame};
+use serde_json::json;
+
+use crate::cassette::{id_key, parse_wire_line, rpc_id, rpc_method, write_frame, Direction, Frame};
 use crate::error::VcrError;
 use crate::redact::Redactor;
 
@@ -36,19 +38,33 @@ impl RecorderState {
         let ts_ms = now.saturating_duration_since(self.start).as_millis() as u64;
         let latency_ms = match dir {
             Direction::C2s => {
-                if let Some(id) = rpc_id(&msg) {
+                if let (Some(id), Some(_)) = (rpc_id(&msg), rpc_method(&msg)) {
                     self.pending.insert(id_key(id), now);
                 }
                 None
             }
-            Direction::S2c => rpc_id(&msg)
-                .and_then(|id| self.pending.remove(&id_key(id)))
-                .map(|sent| now.saturating_duration_since(sent).as_millis() as u64),
+            Direction::S2c => {
+                if rpc_method(&msg).is_none() {
+                    rpc_id(&msg)
+                        .and_then(|id| self.pending.remove(&id_key(id)))
+                        .map(|sent| now.saturating_duration_since(sent).as_millis() as u64)
+                } else {
+                    None
+                }
+            }
         };
-        let redacted = self
-            .redactor
-            .as_ref()
-            .is_some_and(|r| r.redact_value(&mut msg) > 0);
+        let redacted = if let Some(redactor) = &self.redactor {
+            let hits = redactor.redact_value(&mut msg);
+            if redactor.contains_secret_in_value(&msg) {
+                msg = json!({ "_redacted_frame": "[REDACTED:fail_closed]" });
+                true
+            } else {
+                hits > 0
+            }
+        } else {
+            false
+        };
+
         self.seq += 1;
         let frame = Frame {
             seq: self.seq,
@@ -62,6 +78,49 @@ impl RecorderState {
         self.writer.flush()?;
         Ok(())
     }
+}
+
+pub fn map_exit_code(code: Option<i32>, signal: Option<i32>) -> u8 {
+    match code {
+        Some(0) => 0,
+        Some(c) if (1..=255).contains(&c) => c as u8,
+        Some(_) => 1,
+        None => match signal {
+            Some(sig) => 128u8.saturating_add((sig & 0x7f) as u8),
+            None => 1,
+        },
+    }
+}
+
+fn exit_status_to_u8(status: ExitStatus) -> u8 {
+    #[cfg(unix)]
+    let sig = {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal()
+    };
+    #[cfg(not(unix))]
+    let sig: Option<i32> = None;
+    map_exit_code(status.code(), sig)
+}
+
+pub fn create_private_file(path: &Path) -> Result<File, VcrError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 fn pump<R: BufRead, W: Write>(
@@ -80,8 +139,7 @@ fn pump<R: BufRead, W: Write>(
             .lock()
             .expect("recorder mutex poisoned")
             .record_line(dir, &buf)?;
-        let write_res = writer.write_all(&buf).and_then(|()| writer.flush());
-        if let Err(e) = write_res {
+        if let Err(e) = writer.write_all(&buf).and_then(|()| writer.flush()) {
             if stop_on_write_err {
                 break;
             }
@@ -91,25 +149,17 @@ fn pump<R: BufRead, W: Write>(
     Ok(())
 }
 
-pub fn run(cfg: &RecordConfig) -> Result<i32, VcrError> {
+pub fn run(cfg: &RecordConfig) -> Result<u8, VcrError> {
     if cfg.command.is_empty() {
         return Err(VcrError::InvalidArg(
             "missing target command after `--`".into(),
         ));
     }
-    if let Some(parent) = cfg.output.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    let state = Arc::new(Mutex::new(RecorderState {
-        seq: 0,
-        start: Instant::now(),
-        pending: HashMap::new(),
-        writer: BufWriter::new(File::create(&cfg.output)?),
-        redactor: cfg
-            .redact
-            .then(|| Redactor::new(&cfg.redact_patterns))
-            .transpose()?,
-    }));
+    // Validate redactor and spawn child BEFORE creating/truncating output cassette.
+    let redactor = cfg
+        .redact
+        .then(|| Redactor::new(&cfg.redact_patterns))
+        .transpose()?;
     let mut child = Command::new(&cfg.command[0])
         .args(&cfg.command[1..])
         .stdin(Stdio::piped())
@@ -120,6 +170,24 @@ pub fn run(cfg: &RecordConfig) -> Result<i32, VcrError> {
             cmd: cfg.command[0].clone(),
             source,
         })?;
+
+    let file = match create_private_file(&cfg.output) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    };
+
+    let state = Arc::new(Mutex::new(RecorderState {
+        seq: 0,
+        start: Instant::now(),
+        pending: HashMap::new(),
+        writer: BufWriter::new(file),
+        redactor,
+    }));
+
     let child_stdin = child.stdin.take().expect("piped stdin");
     let child_stdout = child.stdout.take().expect("piped stdout");
 
@@ -145,19 +213,25 @@ pub fn run(cfg: &RecordConfig) -> Result<i32, VcrError> {
         &state,
         false,
     );
+    if s2c_res.is_err() {
+        let _ = child.kill();
+    }
     let status = child.wait()?;
     let deadline = Instant::now() + Duration::from_millis(50);
     while !c2s_done.load(Ordering::Acquire) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
     }
     if c2s_done.load(Ordering::Acquire) {
-        if let Ok(res) = c2s.join() {
-            res?;
+        match c2s.join() {
+            Ok(res) => res?,
+            Err(_) => {
+                return Err(VcrError::InvalidArg("c2s recorder thread panicked".into()));
+            }
         }
     }
     s2c_res?;
     if let Ok(mut g) = state.lock() {
         g.writer.flush()?;
     }
-    Ok(status.code().unwrap_or(1))
+    Ok(exit_status_to_u8(status))
 }

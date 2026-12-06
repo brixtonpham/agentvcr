@@ -1,4 +1,5 @@
-use std::fs::{self, File};
+use std::cell::OnceCell;
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -12,6 +13,8 @@ use crate::cassette::{
 };
 use crate::error::VcrError;
 use crate::fault::{FaultAction, FaultConfig};
+use crate::record::create_private_file;
+use crate::redact::Redactor;
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum ReplayMode {
@@ -25,6 +28,7 @@ pub struct ReplayConfig {
     pub mode: ReplayMode,
     pub faults: FaultConfig,
     pub log: Option<PathBuf>,
+    pub redact_log: bool,
 }
 
 #[derive(Debug)]
@@ -48,25 +52,48 @@ impl ReplayTape {
         method: &str,
         tool: Option<&str>,
         params: &Option<Value>,
-    ) -> Option<&mut PairedStep> {
+        param_redactor: &OnceCell<Redactor>,
+    ) -> Result<Option<&mut PairedStep>, VcrError> {
         let idx = match mode {
-            ReplayMode::Strict => self
-                .steps
-                .iter()
-                .position(|s| !s.used && s.method == method && s.params == *params),
+            ReplayMode::Strict => {
+                if let Some(i) = self
+                    .steps
+                    .iter()
+                    .position(|s| !s.used && s.method == method && s.params == *params)
+                {
+                    Some(i)
+                } else if let Some(mut rp) = params.clone() {
+                    let redactor = match param_redactor.get() {
+                        Some(r) => r,
+                        None => {
+                            let r = Redactor::new(&[])?;
+                            let _ = param_redactor.set(r);
+                            param_redactor.get().expect("just initialized")
+                        }
+                    };
+                    if redactor.redact_value(&mut rp) > 0 {
+                        let rp_opt = Some(rp);
+                        self.steps
+                            .iter()
+                            .position(|s| !s.used && s.method == method && s.params == rp_opt)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
             ReplayMode::Method => self
                 .steps
                 .iter()
-                .position(|s| !s.used && s.method == method && s.tool_name.as_deref() == tool)
-                .or_else(|| {
-                    self.steps
-                        .iter()
-                        .position(|s| !s.used && s.method == method)
-                }),
+                .position(|s| !s.used && s.method == method && s.tool_name.as_deref() == tool),
             ReplayMode::Sequential => self.steps.iter().position(|s| !s.used),
-        }?;
+        };
+        let Some(idx) = idx else {
+            return Ok(None);
+        };
         self.steps[idx].used = true;
-        Some(&mut self.steps[idx])
+        Ok(Some(&mut self.steps[idx]))
     }
 }
 
@@ -74,21 +101,37 @@ pub struct SessionLogger {
     writer: BufWriter<File>,
     seq: u64,
     start: Instant,
+    redactor: Option<Redactor>,
 }
 
 impl SessionLogger {
-    pub fn open(path: &Path) -> Result<Self, VcrError> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
-        }
+    pub fn open(path: &Path, redact: bool) -> Result<Self, VcrError> {
+        let redactor = redact.then(|| Redactor::new(&[])).transpose()?;
         Ok(Self {
-            writer: BufWriter::new(File::create(path)?),
+            writer: BufWriter::new(create_private_file(path)?),
             seq: 0,
             start: Instant::now(),
+            redactor,
         })
     }
 
-    fn log(&mut self, dir: Direction, msg: Value, latency_ms: Option<u64>) -> Result<(), VcrError> {
+    fn log(
+        &mut self,
+        dir: Direction,
+        mut msg: Value,
+        latency_ms: Option<u64>,
+    ) -> Result<(), VcrError> {
+        let redacted = if let Some(r) = &self.redactor {
+            let hits = r.redact_value(&mut msg);
+            if r.contains_secret_in_value(&msg) {
+                msg = json!({ "_redacted_frame": "[REDACTED:fail_closed]" });
+                true
+            } else {
+                hits > 0
+            }
+        } else {
+            false
+        };
         self.seq += 1;
         let frame = Frame {
             seq: self.seq,
@@ -96,7 +139,7 @@ impl SessionLogger {
             dir,
             latency_ms,
             msg,
-            redacted: false,
+            redacted,
         };
         write_frame(&mut self.writer, &frame)?;
         self.writer.flush()?;
@@ -106,7 +149,11 @@ impl SessionLogger {
 
 pub fn run(cfg: &ReplayConfig) -> Result<(), VcrError> {
     let mut tape = ReplayTape::from_frames(&read_cassette(&cfg.cassette)?);
-    let mut logger = cfg.log.as_deref().map(SessionLogger::open).transpose()?;
+    let mut logger = cfg
+        .log
+        .as_deref()
+        .map(|p| SessionLogger::open(p, cfg.redact_log))
+        .transpose()?;
     let mut reader = BufReader::new(io::stdin().lock());
     let mut writer = BufWriter::new(io::stdout().lock());
     replay_io(
@@ -119,6 +166,15 @@ pub fn run(cfg: &ReplayConfig) -> Result<(), VcrError> {
     )
 }
 
+enum SingleOutcome {
+    None,
+    Corrupt(String),
+    Response {
+        notifications: Vec<Value>,
+        response: Value,
+    },
+}
+
 pub fn replay_io<R: BufRead, W: Write>(
     tape: &mut ReplayTape,
     mode: ReplayMode,
@@ -127,20 +183,29 @@ pub fn replay_io<R: BufRead, W: Write>(
     writer: &mut W,
     mut logger: Option<&mut SessionLogger>,
 ) -> Result<(), VcrError> {
+    let param_redactor = OnceCell::new();
     for notif in &tape.leading_notifications {
         emit_s2c(writer, &mut logger, notif, None)?;
     }
-    let mut line = String::new();
+
+    let mut buf = Vec::with_capacity(4096);
     while {
-        line.clear();
-        reader.read_line(&mut line)? > 0
+        buf.clear();
+        reader.read_until(b'\n', &mut buf)? > 0
     } {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        let mut trimmed = buf.as_slice();
+        while matches!(trimmed.last(), Some(b'\n' | b'\r')) {
+            trimmed = &trimmed[..trimmed.len() - 1];
+        }
+        if trimmed.is_empty() || trimmed.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
         let req_start = Instant::now();
-        let msg: Value = match serde_json::from_str(trimmed) {
+        let elapsed = || Some(req_start.elapsed().as_millis() as u64);
+        let msg: Value = match std::str::from_utf8(trimmed)
+            .map_err(|e| format!("invalid UTF-8: {e}"))
+            .and_then(|s| serde_json::from_str(s).map_err(|e| e.to_string()))
+        {
             Ok(v) => v,
             Err(e) => {
                 let err = json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":format!("parse error: {e}")}});
@@ -148,58 +213,145 @@ pub fn replay_io<R: BufRead, W: Write>(
                 continue;
             }
         };
+
         if let Some(log) = logger.as_deref_mut() {
             log.log(Direction::C2s, msg.clone(), None)?;
         }
-        let Some(req_id) = rpc_id(&msg).cloned() else {
-            continue;
-        };
-        let method = rpc_method(&msg).unwrap_or("").to_string();
-        let tool = tool_name(&msg).map(str::to_string);
-        let params = normalized_params(&msg);
 
-        let elapsed = || Some(req_start.elapsed().as_millis() as u64);
-        match faults.evaluate(&method, tool.as_deref(), &req_id) {
-            FaultAction::Drop => continue,
-            FaultAction::Corrupt(bad) => {
-                writeln!(writer, "{bad}")?;
-                writer.flush()?;
-                if let Some(log) = logger.as_deref_mut() {
-                    log.log(Direction::S2c, json!({ "_raw": bad }), elapsed())?;
+        match msg {
+            Value::Array(items) => {
+                if items.is_empty() {
+                    let err = invalid_request(Value::Null, "empty batch");
+                    emit_s2c(writer, &mut logger, &err, elapsed())?;
+                    continue;
                 }
-                continue;
+                let mut responses = Vec::new();
+                for item in &items {
+                    match eval_single(item, tape, mode, faults, &param_redactor)? {
+                        SingleOutcome::None => {}
+                        SingleOutcome::Corrupt(bad) => {
+                            emit_corrupt(writer, &mut logger, &bad, elapsed())?;
+                        }
+                        SingleOutcome::Response {
+                            notifications,
+                            response,
+                        } => {
+                            for n in &notifications {
+                                emit_s2c(writer, &mut logger, n, None)?;
+                            }
+                            responses.push(response);
+                        }
+                    }
+                }
+                if !responses.is_empty() {
+                    emit_s2c(writer, &mut logger, &Value::Array(responses), elapsed())?;
+                }
             }
-            FaultAction::Error(err_resp) => {
-                emit_s2c(writer, &mut logger, &err_resp, elapsed())?;
-                continue;
-            }
-            FaultAction::None => {}
+            other => match eval_single(&other, tape, mode, faults, &param_redactor)? {
+                SingleOutcome::None => {}
+                SingleOutcome::Corrupt(bad) => {
+                    emit_corrupt(writer, &mut logger, &bad, elapsed())?;
+                }
+                SingleOutcome::Response {
+                    notifications,
+                    response,
+                } => {
+                    for n in &notifications {
+                        emit_s2c(writer, &mut logger, n, None)?;
+                    }
+                    emit_s2c(writer, &mut logger, &response, elapsed())?;
+                }
+            },
         }
+    }
+    Ok(())
+}
 
-        if let Some(step) = tape.match_step(mode, &method, tool.as_deref(), &params) {
-            for notif in &step.notifications {
-                emit_s2c(writer, &mut logger, notif, None)?;
-            }
-            if let Some(mut resp) = step.response.clone() {
-                if let Some(obj) = resp.as_object_mut() {
-                    obj.insert("id".to_string(), req_id);
-                }
-                emit_s2c(writer, &mut logger, &resp, elapsed())?;
-            }
-        } else {
-            let target = tool
-                .as_deref()
-                .map_or_else(|| method.clone(), |t| format!("{method}:{t}"));
-            let miss = json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {
-                    "code": -32004,
-                    "message": format!("agentvcr cassette miss: no matching entry for '{target}'")
-                }
+fn eval_single(
+    msg: &Value,
+    tape: &mut ReplayTape,
+    mode: ReplayMode,
+    faults: &FaultConfig,
+    param_redactor: &OnceCell<Redactor>,
+) -> Result<SingleOutcome, VcrError> {
+    if !msg.is_object() {
+        return Ok(SingleOutcome::Response {
+            notifications: Vec::new(),
+            response: invalid_request(Value::Null, "request must be a JSON object"),
+        });
+    }
+    let Some(req_id) = rpc_id(msg).cloned() else {
+        return Ok(SingleOutcome::None);
+    };
+    let Some(method) = rpc_method(msg) else {
+        return Ok(SingleOutcome::Response {
+            notifications: Vec::new(),
+            response: invalid_request(req_id, "missing JSON-RPC method"),
+        });
+    };
+    let tool = tool_name(msg).map(str::to_string);
+    let params = normalized_params(msg);
+
+    match faults.evaluate(method, tool.as_deref(), &req_id) {
+        FaultAction::Drop => return Ok(SingleOutcome::None),
+        FaultAction::Corrupt(bad) => return Ok(SingleOutcome::Corrupt(bad)),
+        FaultAction::Error(err_resp) => {
+            return Ok(SingleOutcome::Response {
+                notifications: Vec::new(),
+                response: err_resp,
             });
-            emit_s2c(writer, &mut logger, &miss, elapsed())?;
         }
+        FaultAction::None => {}
+    }
+
+    let target = tool
+        .as_deref()
+        .map_or_else(|| method.to_string(), |t| format!("{method}:{t}"));
+    if let Some(step) = tape.match_step(mode, method, tool.as_deref(), &params, param_redactor)? {
+        if let Some(mut resp) = step.response.clone() {
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert("id".to_string(), req_id);
+            }
+            return Ok(SingleOutcome::Response {
+                notifications: step.notifications.clone(),
+                response: resp,
+            });
+        }
+        return Ok(SingleOutcome::Response {
+            notifications: step.notifications.clone(),
+            response: cassette_miss(
+                req_id,
+                &format!("agentvcr cassette miss: recorded step for '{target}' has no response"),
+            ),
+        });
+    }
+    Ok(SingleOutcome::Response {
+        notifications: Vec::new(),
+        response: cassette_miss(
+            req_id,
+            &format!("agentvcr cassette miss: no matching entry for '{target}'"),
+        ),
+    })
+}
+
+fn invalid_request(id: Value, detail: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":format!("invalid request: {detail}")}})
+}
+
+fn cassette_miss(id: Value, message: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32004,"message":message}})
+}
+
+fn emit_corrupt<W: Write>(
+    writer: &mut W,
+    logger: &mut Option<&mut SessionLogger>,
+    bad: &str,
+    latency_ms: Option<u64>,
+) -> Result<(), VcrError> {
+    writeln!(writer, "{bad}")?;
+    writer.flush()?;
+    if let Some(log) = logger.as_deref_mut() {
+        log.log(Direction::S2c, json!({ "_raw": bad }), latency_ms)?;
     }
     Ok(())
 }
