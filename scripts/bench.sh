@@ -10,7 +10,7 @@ trap 'rm -rf "$bench_dir"' EXIT
 mkdir -p "$bench_dir"
 
 AGENTVCR_BIN="$bin_path" AGENTVCR_BENCH_DIR="$bench_dir" python3 - <<'EOF'
-import json, os, statistics, subprocess, time
+import json, math, os, statistics, subprocess, time
 
 bin_path = os.environ["AGENTVCR_BIN"]
 bench_dir = os.environ["AGENTVCR_BENCH_DIR"]
@@ -70,6 +70,6 @@ size_bytes = os.path.getsize(bin_path)
 spawn_times.sort()
 rpc_times.sort()
 print(f"binary_bytes={size_bytes} ({size_bytes/1024/1024:.2f} MiB)")
-print(f"full_session_spawn_ms: min={spawn_times[0]:.2f} p50={statistics.median(spawn_times):.2f} p95={spawn_times[int(0.95*len(spawn_times))-1]:.2f}")
-print(f"per_rpc_roundtrip_ms:  min={rpc_times[0]:.3f} p50={statistics.median(rpc_times):.3f} p95={rpc_times[int(0.95*len(rpc_times))-1]:.3f}")
+print(f"full_session_spawn_ms: min={spawn_times[0]:.2f} p50={statistics.median(spawn_times):.2f} p95={spawn_times[math.ceil(0.95*len(spawn_times))-1]:.2f}")
+print(f"per_rpc_roundtrip_ms:  min={rpc_times[0]:.3f} p50={statistics.median(rpc_times):.3f} p95={rpc_times[math.ceil(0.95*len(rpc_times))-1]:.3f}")
 EOF

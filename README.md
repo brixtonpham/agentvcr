@@ -1,13 +1,17 @@
 # agentvcr
 
-Deterministic MCP (`stdio` JSON-RPC 2.0) flight recorder, offline replayer, fault injector, fail-closed secret redactor, and semantic trajectory differ.
+Deterministic MCP (`stdio` JSON-RPC 2.0) flight recorder, offline replayer, fault injector, pattern-based secret redactor, and semantic trajectory differ.
 
 Drop `agentvcr` in front of any stdio MCP server with zero server or client code changes:
 
-- **Record** live MCP traffic to line-delimited JSONL cassettes while redacting credentials inline (fail-closed) before disk writes.
+- **Record** live MCP traffic to line-delimited JSONL cassettes while redacting matched keys and secret patterns inline before disk writes (failing closed by wiping the frame if any matcher still hits).
 - **Replay** recorded cassettes 100% offline as a stdio MCP server with fail-closed `-32004` cassette misses and deterministic fault injection.
 - **Diff** two agent trajectories semantically (ignoring JSON-RPC IDs and timestamps, flagging both JSON-RPC errors and MCP `result.isError: true`) as a CI regression gate.
 - **Inspect** and atomically **scrub** cassettes before sharing or committing fixtures.
+
+## Demo
+
+Watch the 24-second 60fps terminal demo (`record` -> offline `replay` with fault injection -> semantic `diff`): [agentvcr-demo-60fps.mp4](https://github.com/brixtonpham/agentvcr/releases/download/v0.1.0/agentvcr-demo-60fps.mp4) (also attached to the [`v0.1.0` GitHub Release](https://github.com/brixtonpham/agentvcr/releases/tag/v0.1.0)).
 
 ## Measured Performance (`v0.1.0`, Apple Silicon)
 
@@ -16,10 +20,12 @@ Pure `std` Rust (`#![forbid(unsafe_code)]`, zero async runtime, 5 direct depende
 | Metric | Measured |
 | --- | --- |
 | Release binary size (stripped + LTO) | **1.71 MiB** (`1,795,328` bytes) |
-| Cold spawn + 3-RPC MCP session replay + exit (30 runs) | **2.32 ms** p50 / **2.59 ms** p95 |
+| Fresh process spawn (after 3 warmups) + 3-RPC MCP session replay + exit (30 runs) | **2.32 ms** p50 / **2.59 ms** p95 |
 | Steady-state per-RPC stdio roundtrip (100 RPCs) | **0.006 ms** p50 / **0.010 ms** p95 |
 
 ## Install
+
+Download a prebuilt binary for Linux, macOS, or Windows from [GitHub Releases (`v0.1.0`)](https://github.com/brixtonpham/agentvcr/releases/tag/v0.1.0), or build from source:
 
 ```sh
 cargo install --path .
@@ -113,7 +119,7 @@ Non-JSON or invalid UTF-8 wire lines are forwarded unchanged on the wire during 
 
 ## Built-in Secret Redaction
 
-Redaction runs recursively across every JSON string, JSON object key, and sensitive key (`Authorization`, `Proxy-Authorization`, `X-Api-Key`, `api_key`, `password`, `secret`, `client_secret`, `access_token`, `refresh_token`, `id_token`, `session_token`, `auth_token`, `private_key`, `cookie`, `set-cookie`) before writing to disk. Recording is fail-closed: if a secret pattern survives redaction, the frame payload is replaced with `{"_redacted_frame": "[REDACTED:fail_closed]"}`.
+Redaction runs recursively across every JSON string, JSON object key, and sensitive key (`Authorization`, `Proxy-Authorization`, `X-Api-Key`, `api_key`, `password`, `secret`, `client_secret`, `access_token`, `refresh_token`, `id_token`, `session_token`, `auth_token`, `private_key`, `cookie`, `set-cookie`) using the built-in matchers below plus any custom `--redact-pattern` regexes before writing to disk. Recording fails closed against those matchers: if any built-in or custom matcher still hits after redaction, the frame payload is wiped and replaced with `{"_redacted_frame": "[REDACTED:fail_closed]"}`. Unknown or proprietary secret formats that do not match a built-in key or pattern require `--redact-pattern`.
 
 | Secret type | Replacement |
 | --- | --- |
