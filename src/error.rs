@@ -35,4 +35,7 @@ pub enum VcrError {
 
     #[error("redaction verification failed: {0} frame(s) still contain secret patterns")]
     RedactionIncomplete(usize),
+
+    #[error("HTTP error: {0}")]
+    Http(String),
 }

@@ -8,14 +8,16 @@ use clap::{Parser, Subcommand};
 use agentvcr::error::VcrError;
 use agentvcr::fault::{ErrorFault, FaultConfig};
 use agentvcr::record::RecordConfig;
+use agentvcr::record_http::RecordHttpConfig;
 use agentvcr::replay::{ReplayConfig, ReplayMode};
-use agentvcr::{diff, inspect, record, replay, scrub};
+use agentvcr::replay_http::ReplayHttpConfig;
+use agentvcr::{diff, inspect, record, record_http, replay, replay_http, scrub};
 
 #[derive(Parser)]
 #[command(
     name = "agentvcr",
     version,
-    about = "Deterministic MCP stdio flight recorder, offline replayer, fault injector, and trajectory differ"
+    about = "Deterministic MCP (stdio + Streamable HTTP/SSE) flight recorder, offline replayer, fault injector, and trajectory differ"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -38,6 +40,40 @@ enum Commands {
     /// Replay a recorded cassette offline as a stdio MCP server
     Replay {
         cassette: PathBuf,
+        #[arg(long = "mode", value_enum, default_value_t = ReplayMode::Strict)]
+        mode: ReplayMode,
+        #[arg(long = "fault-latency-ms")]
+        fault_latency_ms: Option<u64>,
+        #[arg(long = "fault-error")]
+        fault_errors: Vec<String>,
+        #[arg(long = "fault-drop")]
+        fault_drops: Vec<String>,
+        #[arg(long = "fault-corrupt")]
+        fault_corrupts: Vec<String>,
+        #[arg(long = "log")]
+        log: Option<PathBuf>,
+        #[arg(long = "no-redact")]
+        no_redact: bool,
+    },
+    /// Record a Streamable HTTP / SSE MCP session via reverse proxy with inline secret redaction
+    RecordHttp {
+        #[arg(long = "upstream")]
+        upstream: String,
+        #[arg(long = "listen", default_value = "127.0.0.1:0")]
+        listen: String,
+        #[arg(short = 'o', long = "out", visible_alias = "output")]
+        output: PathBuf,
+        #[arg(long = "no-redact")]
+        no_redact: bool,
+        #[arg(long = "redact-pattern")]
+        redact_patterns: Vec<String>,
+    },
+    /// Replay a recorded cassette offline as a Streamable HTTP / SSE MCP server
+    ReplayHttp {
+        #[arg(short = 'c', long = "cassette")]
+        cassette: PathBuf,
+        #[arg(long = "listen", default_value = "127.0.0.1:0")]
+        listen: String,
         #[arg(long = "mode", value_enum, default_value_t = ReplayMode::Strict)]
         mode: ReplayMode,
         #[arg(long = "fault-latency-ms")]
@@ -110,6 +146,52 @@ fn dispatch(cli: Cli) -> Result<ExitCode, VcrError> {
                 .collect::<Result<Vec<_>, _>>()?;
             replay::run(&ReplayConfig {
                 cassette,
+                mode,
+                faults: FaultConfig {
+                    latency_ms: fault_latency_ms,
+                    errors,
+                    drops: fault_drops,
+                    corrupts: fault_corrupts,
+                },
+                log,
+                redact_log: !no_redact,
+            })?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::RecordHttp {
+            upstream,
+            listen,
+            output,
+            no_redact,
+            redact_patterns,
+        } => {
+            record_http::run(&RecordHttpConfig {
+                upstream,
+                listen,
+                output,
+                redact: !no_redact,
+                redact_patterns,
+            })?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::ReplayHttp {
+            cassette,
+            listen,
+            mode,
+            fault_latency_ms,
+            fault_errors,
+            fault_drops,
+            fault_corrupts,
+            log,
+            no_redact,
+        } => {
+            let errors = fault_errors
+                .iter()
+                .map(|s| ErrorFault::parse(s))
+                .collect::<Result<Vec<_>, _>>()?;
+            replay_http::run(&ReplayHttpConfig {
+                cassette,
+                listen,
                 mode,
                 faults: FaultConfig {
                     latency_ms: fault_latency_ms,

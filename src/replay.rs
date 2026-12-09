@@ -18,6 +18,7 @@ use crate::redact::Redactor;
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum ReplayMode {
+    #[value(alias = "exact")]
     Strict,
     Sequential,
     Method,
@@ -46,7 +47,7 @@ impl ReplayTape {
         }
     }
 
-    fn match_step(
+    pub fn match_step(
         &mut self,
         mode: ReplayMode,
         method: &str,
@@ -115,16 +116,41 @@ impl SessionLogger {
         })
     }
 
-    fn log(
+    pub fn log(
+        &mut self,
+        dir: Direction,
+        msg: Value,
+        latency_ms: Option<u64>,
+    ) -> Result<(), VcrError> {
+        self.log_with_http(dir, msg, latency_ms, None)
+    }
+
+    pub fn log_with_http(
         &mut self,
         dir: Direction,
         mut msg: Value,
         latency_ms: Option<u64>,
+        mut http: Option<crate::cassette::HttpMeta>,
     ) -> Result<(), VcrError> {
         let redacted = if let Some(r) = &self.redactor {
-            let hits = r.redact_value(&mut msg);
-            if r.contains_secret_in_value(&msg) {
+            let mut hits = r.redact_value(&mut msg);
+            if let Some(meta) = &mut http {
+                hits += r.redact_http_meta(meta);
+            }
+            let residual = r.contains_secret_in_value(&msg)
+                || http
+                    .as_ref()
+                    .is_some_and(|m| r.contains_secret_in_http_meta(m));
+            if residual {
                 msg = json!({ "_redacted_frame": "[REDACTED:fail_closed]" });
+                if let Some(meta) = &mut http {
+                    meta.headers.clear();
+                    meta.path = Some("[REDACTED:fail_closed]".to_string());
+                    meta.session_id = None;
+                    meta.content_type = None;
+                    meta.sse_event = None;
+                    meta.sse_id = None;
+                }
                 true
             } else {
                 hits > 0
@@ -140,6 +166,7 @@ impl SessionLogger {
             latency_ms,
             msg,
             redacted,
+            http,
         };
         write_frame(&mut self.writer, &frame)?;
         self.writer.flush()?;

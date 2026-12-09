@@ -1,31 +1,32 @@
 # agentvcr
 
-Deterministic MCP (`stdio` JSON-RPC 2.0) flight recorder, offline replayer, fault injector, pattern-based secret redactor, and semantic trajectory differ.
+Deterministic MCP (`stdio` + Streamable HTTP/SSE JSON-RPC 2.0) flight recorder, offline replayer, fault injector, pattern-based secret redactor, and semantic trajectory differ.
 
-Drop `agentvcr` in front of any stdio MCP server with zero server or client code changes:
+Drop `agentvcr` in front of any stdio or Streamable HTTP/SSE MCP server with zero server or client code changes:
 
-- **Record** live MCP traffic to line-delimited JSONL cassettes while redacting matched keys and secret patterns inline before disk writes (failing closed by wiping the frame if any matcher still hits).
-- **Replay** recorded cassettes 100% offline as a stdio MCP server with fail-closed `-32004` cassette misses and deterministic fault injection.
+- **Record** live MCP traffic (`record` for stdio, `record-http` for Streamable HTTP/SSE) to line-delimited JSONL cassettes while redacting matched headers, keys, and secret patterns inline before disk writes (failing closed by wiping the frame if any matcher still hits).
+- **Replay** recorded cassettes 100% offline (`replay` for stdio, `replay-http` for Streamable HTTP/SSE) with fail-closed `-32004` cassette misses, `Mcp-Session-Id` handling, concurrent client support, and deterministic fault injection.
 - **Diff** two agent trajectories semantically (ignoring JSON-RPC IDs and timestamps, flagging both JSON-RPC errors and MCP `result.isError: true`) as a CI regression gate.
-- **Inspect** and atomically **scrub** cassettes before sharing or committing fixtures.
+- **Inspect** and atomically **scrub** cassettes (stdio and HTTP/SSE) before sharing or committing fixtures.
 
 ## Demo
 
 Watch the 24-second 60fps terminal demo (`record` -> offline `replay` with fault injection -> semantic `diff`): [agentvcr-demo-60fps.mp4](https://github.com/brixtonpham/agentvcr/releases/download/v0.1.0/agentvcr-demo-60fps.mp4) (also attached to the [`v0.1.0` GitHub Release](https://github.com/brixtonpham/agentvcr/releases/tag/v0.1.0)).
 
-## Measured Performance (`v0.1.0`, Apple Silicon)
+## Measured Performance (`v0.2.0`, Apple Silicon)
 
-Pure `std` Rust (`#![forbid(unsafe_code)]`, zero async runtime, 5 direct dependencies). Reproduce locally with `bash scripts/bench.sh`:
+Pure `std` Rust (`#![forbid(unsafe_code)]`, zero async runtime, 5 direct dependencies). Reproduce locally with `bash scripts/bench.sh` and `cargo test --release --test e2e_http -- --nocapture`:
 
 | Metric | Measured |
 | --- | --- |
-| Release binary size (stripped + LTO) | **1.71 MiB** (`1,795,328` bytes) |
-| Fresh process spawn (after 3 warmups) + 3-RPC MCP session replay + exit (30 runs) | **2.32 ms** p50 / **2.59 ms** p95 |
-| Steady-state per-RPC stdio roundtrip (100 RPCs) | **0.006 ms** p50 / **0.010 ms** p95 |
+| Release binary size (stripped + LTO) | **1.87 MiB** (`1,961,424` bytes) |
+| Steady-state loopback `replay-http` roundtrip (50 RPCs) | **0.042 ms** p50 / **0.061 ms** p95 |
+| Fresh process spawn + 3-RPC stdio session replay + exit (`v0.1.0`, 30 runs) | **2.32 ms** p50 / **2.59 ms** p95 |
+| Steady-state per-RPC stdio roundtrip (`v0.1.0`, 100 RPCs) | **0.006 ms** p50 / **0.010 ms** p95 |
 
 ## Install
 
-Download a prebuilt binary for Linux, macOS, or Windows from [GitHub Releases (`v0.1.0`)](https://github.com/brixtonpham/agentvcr/releases/tag/v0.1.0), or build from source:
+Download a prebuilt binary for Linux, macOS, or Windows from [GitHub Releases (`v0.2.0`)](https://github.com/brixtonpham/agentvcr/releases/tag/v0.2.0), or build from source:
 
 ```sh
 cargo install --path .
@@ -76,6 +77,28 @@ agentvcr replay fixtures/github.jsonl \
   --fault-corrupt tools/list \
   --fault-drop ping \
   --log out/replay-run.jsonl
+```
+
+### 2b. Record & replay Streamable HTTP / SSE MCP servers (MCP 2025-03-26 / 2025-06-18)
+
+Start the transparent HTTP/1.1 + SSE reverse proxy in front of an HTTP MCP server. Real auth headers are forwarded to `--upstream` while sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`, `Api-Key`, `X-Auth-Token`) and secret body/URL patterns are scrubbed inline before writing the cassette:
+
+```sh
+agentvcr record-http \
+  --upstream http://127.0.0.1:8080 \
+  --listen 127.0.0.1:8787 \
+  --out fixtures/http-mcp.jsonl
+```
+
+Pass `--listen 127.0.0.1:0` to bind an ephemeral port (the bound URL is printed to stderr as `agentvcr record-http listening on http://127.0.0.1:<port> -> ...`).
+
+Replay recorded `application/json` and `text/event-stream` SSE responses 100% offline with concurrent client support, `Mcp-Session-Id` propagation, `--mode exact|method|sequential`, and all stdio fault-injection flags:
+
+```sh
+agentvcr replay-http \
+  --cassette fixtures/http-mcp.jsonl \
+  --listen 127.0.0.1:8787 \
+  --mode exact
 ```
 
 ### 3. Diff two trajectories in CI
@@ -133,10 +156,25 @@ Redaction runs recursively across every JSON string, JSON object key, and sensit
 | PEM private key blocks (full or truncated) | `[REDACTED:private_key]` |
 | Custom `--redact-pattern <REGEX>` | `[REDACTED:custom]` |
 
-## Scope (`v0.1.0`)
+## CI & Test-Runner Fixtures
 
-- Supported: newline-delimited JSON-RPC 2.0 over `stdio` (including batch arrays and bidirectional server requests).
-- Out of scope in `v0.1.0`: Streamable HTTP / SSE MCP transports and binary framing.
+Drop-in, zero-dependency helpers spawn `agentvcr replay-http` on an ephemeral loopback port, wait until ready, and tear down cleanly:
+
+- **Python (`pytest` / `unittest`):** [`integrations/pytest/agentvcr_fixture.py`](integrations/pytest/agentvcr_fixture.py) and runnable example [`integrations/pytest/test_example_mcp.py`](integrations/pytest/test_example_mcp.py).
+- **Node (`vitest` / `node:test`):** [`integrations/vitest/agentvcr.mjs`](integrations/vitest/agentvcr.mjs) and runnable example [`integrations/vitest/example.test.mjs`](integrations/vitest/example.test.mjs).
+- **GitHub Actions workflow:** see [`docs/ci-integration.md`](docs/ci-integration.md).
+
+```yaml
+- name: Run offline MCP replay tests
+  run: pytest tests/
+- name: Gate trajectory regressions
+  run: agentvcr diff fixtures/baseline.jsonl out/candidate.jsonl --latency-threshold-pct 25
+```
+
+## Scope (`v0.2.0`)
+
+- Supported: newline-delimited JSON-RPC 2.0 over `stdio` (including batch arrays and bidirectional server requests) AND Streamable HTTP/1.1 + `text/event-stream` SSE MCP transport (`POST`, `GET`, `DELETE`, `Content-Length`, `Transfer-Encoding: chunked`, `Mcp-Session-Id`, strict anti-smuggling framing checks).
+- Out of scope in `v0.2.0`: native TLS (`https://`) termination (terminate TLS locally in front of `http://` upstream) and HTTP/2.
 
 ## Development
 

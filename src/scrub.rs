@@ -27,7 +27,10 @@ pub fn run(
 
     let (mut frames_redacted, mut secrets_redacted) = (0usize, 0usize);
     for frame in &mut frames {
-        let hits = redactor.redact_value(&mut frame.msg);
+        let mut hits = redactor.redact_value(&mut frame.msg);
+        if let Some(http) = &mut frame.http {
+            hits += redactor.redact_http_meta(http);
+        }
         if hits > 0 {
             frame.redacted = true;
             frames_redacted += 1;
@@ -37,7 +40,12 @@ pub fn run(
 
     let remaining = frames
         .iter()
-        .filter(|f| redactor.contains_secret_in_value(&f.msg))
+        .filter(|f| {
+            redactor.contains_secret_in_value(&f.msg)
+                || f.http
+                    .as_ref()
+                    .is_some_and(|h| redactor.contains_secret_in_http_meta(h))
+        })
         .count();
     if remaining > 0 {
         return Err(VcrError::RedactionIncomplete(remaining));

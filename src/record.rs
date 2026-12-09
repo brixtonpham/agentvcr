@@ -73,6 +73,7 @@ impl RecorderState {
             latency_ms,
             msg,
             redacted,
+            http: None,
         };
         write_frame(&mut self.writer, &frame)?;
         self.writer.flush()?;

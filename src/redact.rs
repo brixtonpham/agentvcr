@@ -1,8 +1,10 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use regex::{Captures, Regex};
 use serde_json::{Map, Value};
 
+use crate::cassette::HttpMeta;
 use crate::error::VcrError;
 
 enum RuleKind {
@@ -26,6 +28,9 @@ const SENSITIVE_KEYS: &[&str] = &[
     "authorization",
     "proxy-authorization",
     "x-api-key",
+    "x-auth-token",
+    "x-access-token",
+    "x-secret-key",
     "api_key",
     "api-key",
     "apikey",
@@ -85,12 +90,12 @@ const PREFIXED_RULES: &[(&str, &str, &str)] = &[
     (
         "url_secret",
         "",
-        r#"(?i)(?P<p>[?&](?:api_key|apikey|token|access_token|secret|key|auth)=)(?P<v>[^&\s"']+)"#,
+        r#"(?i)(?P<p>[?&](?:api_key|api-key|apikey|token|access_token|refresh_token|auth_token|client_secret|password|secret|key|auth)=)(?P<v>[^&\s"']+)"#,
     ),
     (
         "header",
         "\"",
-        r#"(?i)(?P<p>"(?:authorization|proxy-authorization|x-api-key)"\s*:\s*")(?P<v>[^"]+)""#,
+        r#"(?i)(?P<p>"(?:authorization|proxy-authorization|x-api-key|api-key|x-auth-token|cookie|set-cookie)"\s*:\s*")(?P<v>[^"]+)""#,
     ),
 ];
 
@@ -246,6 +251,137 @@ impl Redactor {
             other => self.contains_secret_in_value(other),
         }
     }
+
+    pub fn redact_http_meta(&self, meta: &mut HttpMeta) -> usize {
+        let mut hits = 0usize;
+        if let Some(path) = &mut meta.path {
+            let (next, h) = self.redact_str(path);
+            if h > 0 {
+                *path = next;
+                hits += h;
+            }
+        }
+        if let Some(session_id) = &mut meta.session_id {
+            let (next, h) = self.redact_str(session_id);
+            if h > 0 {
+                *session_id = next;
+                hits += h;
+            }
+        }
+        if let Some(ct) = &mut meta.content_type {
+            let (next, h) = self.redact_str(ct);
+            if h > 0 {
+                *ct = next;
+                hits += h;
+            }
+        }
+        if let Some(ev) = &mut meta.sse_event {
+            let (next, h) = self.redact_str(ev);
+            if h > 0 {
+                *ev = next;
+                hits += h;
+            }
+        }
+        if let Some(id) = &mut meta.sse_id {
+            let (next, h) = self.redact_str(id);
+            if h > 0 {
+                *id = next;
+                hits += h;
+            }
+        }
+        if !meta.headers.is_empty() {
+            let mut rebuilt = BTreeMap::new();
+            for (k, v) in std::mem::take(&mut meta.headers) {
+                let (key, kh) = self.redact_str(&k);
+                hits += kh;
+                let val = if let Some(kind) = sensitive_key_kind(&k) {
+                    if !v.trim().is_empty() && !is_single_redacted_marker(&v) {
+                        hits += 1;
+                        format!("[REDACTED:{kind}]")
+                    } else {
+                        v
+                    }
+                } else {
+                    let (next, vh) = self.redact_str(&v);
+                    hits += vh;
+                    next
+                };
+                rebuilt.insert(key, val);
+            }
+            meta.headers = rebuilt;
+        }
+        hits
+    }
+
+    pub fn contains_secret_in_http_meta(&self, meta: &HttpMeta) -> bool {
+        if meta
+            .path
+            .as_deref()
+            .is_some_and(|p| self.contains_secret_in_str(p))
+        {
+            return true;
+        }
+        if meta
+            .session_id
+            .as_deref()
+            .is_some_and(|s| self.contains_secret_in_str(s))
+        {
+            return true;
+        }
+        if meta
+            .content_type
+            .as_deref()
+            .is_some_and(|c| self.contains_secret_in_str(c))
+        {
+            return true;
+        }
+        if meta
+            .sse_event
+            .as_deref()
+            .is_some_and(|e| self.contains_secret_in_str(e))
+        {
+            return true;
+        }
+        if meta
+            .sse_id
+            .as_deref()
+            .is_some_and(|i| self.contains_secret_in_str(i))
+        {
+            return true;
+        }
+        meta.headers.iter().any(|(k, v)| {
+            if self.contains_secret_in_str(k) {
+                return true;
+            }
+            if sensitive_key_kind(k).is_some() {
+                return !v.trim().is_empty() && !is_single_redacted_marker(v);
+            }
+            self.contains_secret_in_str(v)
+        })
+    }
+}
+
+pub fn count_redacted_markers_in_http(meta: &HttpMeta) -> usize {
+    let mut total = 0usize;
+    if let Some(p) = &meta.path {
+        total += p.matches("[REDACTED:").count();
+    }
+    if let Some(s) = &meta.session_id {
+        total += s.matches("[REDACTED:").count();
+    }
+    if let Some(c) = &meta.content_type {
+        total += c.matches("[REDACTED:").count();
+    }
+    if let Some(e) = &meta.sse_event {
+        total += e.matches("[REDACTED:").count();
+    }
+    if let Some(i) = &meta.sse_id {
+        total += i.matches("[REDACTED:").count();
+    }
+    for (k, v) in &meta.headers {
+        total += k.matches("[REDACTED:").count() + v.matches("[REDACTED:").count();
+    }
+    total
 }
 
 pub fn count_redacted_markers(value: &Value) -> usize {
@@ -274,7 +410,7 @@ pub fn is_single_redacted_marker(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-fn sensitive_key_kind(key: &str) -> Option<String> {
+pub fn sensitive_key_kind(key: &str) -> Option<String> {
     let lower = key.to_ascii_lowercase();
     SENSITIVE_KEYS
         .iter()

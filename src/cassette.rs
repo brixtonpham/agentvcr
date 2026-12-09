@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -15,6 +15,28 @@ pub enum Direction {
     S2c,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HttpMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sse: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sse_event: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sse_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Frame {
     pub seq: u64,
@@ -23,6 +45,8 @@ pub struct Frame {
     pub latency_ms: Option<u64>,
     pub msg: Value,
     pub redacted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<HttpMeta>,
 }
 
 #[derive(Debug, Clone)]
@@ -36,16 +60,20 @@ pub struct PairedStep {
     pub response: Option<Value>,
     pub error: Option<Value>,
     pub used: bool,
+    pub sse: bool,
+    pub session_id: Option<String>,
+    pub http_status: Option<u16>,
 }
 
 pub fn pair_steps(frames: &[Frame]) -> (Vec<Value>, Vec<PairedStep>) {
     let mut leading = Vec::new();
-    let mut pending_notifs = Vec::new();
+    let mut pending_notifs: Vec<(Value, bool)> = Vec::new();
     let mut steps: Vec<PairedStep> = Vec::new();
     let mut pending: HashMap<String, VecDeque<usize>> = HashMap::new();
     let mut last_responded: Option<usize> = None;
 
     for f in frames {
+        let is_sse = f.http.as_ref().is_some_and(|h| h.sse);
         match f.dir {
             Direction::C2s => {
                 if let (Some(id), Some(method)) = (rpc_id(&f.msg), rpc_method(&f.msg)) {
@@ -60,6 +88,9 @@ pub fn pair_steps(frames: &[Frame]) -> (Vec<Value>, Vec<PairedStep>) {
                         response: None,
                         error: None,
                         used: false,
+                        sse: false,
+                        session_id: f.http.as_ref().and_then(|h| h.session_id.clone()),
+                        http_status: None,
                     });
                     pending.entry(id_key(id)).or_default().push_back(index);
                 }
@@ -69,16 +100,32 @@ pub fn pair_steps(frames: &[Frame]) -> (Vec<Value>, Vec<PairedStep>) {
                 let method = rpc_method(&f.msg);
                 if let (Some(id), None) = (id, method) {
                     if let Some(idx) = pending.get_mut(&id_key(id)).and_then(VecDeque::pop_front) {
-                        steps[idx].notifications.append(&mut pending_notifs);
+                        for (notif, notif_sse) in pending_notifs.drain(..) {
+                            steps[idx].notifications.push(notif);
+                            if notif_sse {
+                                steps[idx].sse = true;
+                            }
+                        }
                         steps[idx].error = extract_error(&f.msg);
                         steps[idx].response = Some(f.msg.clone());
+                        if is_sse {
+                            steps[idx].sse = true;
+                        }
+                        if let Some(http) = &f.http {
+                            if http.session_id.is_some() {
+                                steps[idx].session_id = http.session_id.clone();
+                            }
+                            if http.status.is_some() {
+                                steps[idx].http_status = http.status;
+                            }
+                        }
                         last_responded = Some(idx);
                     }
                 } else if id.is_none() && method.is_some() {
                     if steps.is_empty() {
                         leading.push(f.msg.clone());
                     } else {
-                        pending_notifs.push(f.msg.clone());
+                        pending_notifs.push((f.msg.clone(), is_sse));
                     }
                 }
             }
@@ -86,9 +133,19 @@ pub fn pair_steps(frames: &[Frame]) -> (Vec<Value>, Vec<PairedStep>) {
     }
     if !pending_notifs.is_empty() {
         if let Some(idx) = last_responded {
-            steps[idx].notifications.append(&mut pending_notifs);
+            for (notif, notif_sse) in pending_notifs.drain(..) {
+                steps[idx].notifications.push(notif);
+                if notif_sse {
+                    steps[idx].sse = true;
+                }
+            }
         } else if let Some(last) = steps.last_mut() {
-            last.notifications.append(&mut pending_notifs);
+            for (notif, notif_sse) in pending_notifs.drain(..) {
+                last.notifications.push(notif);
+                if notif_sse {
+                    last.sse = true;
+                }
+            }
         }
     }
     (leading, steps)

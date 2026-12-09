@@ -18,6 +18,7 @@ fn mk_frame(seq: u64, ts_ms: u64, dir: Direction, latency_ms: Option<u64>, msg: 
         latency_ms,
         msg,
         redacted: false,
+        http: None,
     }
 }
 
@@ -424,4 +425,177 @@ fn scrub_atomic_in_place_redacts_and_verifies() {
     assert!(after.contains("[REDACTED:authorization]"));
     assert!(after.contains("[REDACTED:github_token]"));
     assert!(after.contains("[REDACTED:custom]"));
+}
+
+#[test]
+fn http_proto_url_and_framing_security_guards() {
+    use agentvcr::http_proto::{
+        parse_framing, read_next_sse_event, validate_header_pair, BodyFraming, UpstreamUrl,
+    };
+
+    let u = UpstreamUrl::parse("http://127.0.0.1:8080/mcp/").unwrap();
+    assert_eq!(u.connect_addr(), "127.0.0.1:8080");
+    assert_eq!(u.host_header(), "127.0.0.1:8080");
+    assert_eq!(u.resolve_target("/"), "/mcp");
+    assert_eq!(u.resolve_target("/mcp"), "/mcp");
+    assert_eq!(u.resolve_target("/mcp?x=1"), "/mcp?x=1");
+    assert_eq!(u.resolve_target("/events"), "/mcp/events");
+
+    let u6 = UpstreamUrl::parse("http://[::1]:9000").unwrap();
+    assert_eq!(u6.connect_addr(), "[::1]:9000");
+
+    assert!(UpstreamUrl::parse("https://example.com").is_err());
+    assert!(UpstreamUrl::parse("http://user:pass@127.0.0.1:8080").is_err());
+    assert!(UpstreamUrl::parse("http://127.0.0.1:8080\r\nX-Inject: 1").is_err());
+
+    // Framing smuggling checks.
+    assert!(parse_framing(
+        &[
+            ("Content-Length".into(), "4".into()),
+            ("Transfer-Encoding".into(), "chunked".into()),
+        ],
+        false,
+    )
+    .is_err());
+    assert!(parse_framing(
+        &[
+            ("Content-Length".into(), "4".into()),
+            ("Content-Length".into(), "5".into()),
+        ],
+        false,
+    )
+    .is_err());
+    assert_eq!(
+        parse_framing(
+            &[
+                ("Content-Length".into(), "4".into()),
+                ("Content-Length".into(), "4".into()),
+            ],
+            false,
+        )
+        .unwrap(),
+        BodyFraming::ContentLength(4)
+    );
+    assert!(parse_framing(
+        &[("Transfer-Encoding".into(), "gzip, chunked".into())],
+        false
+    )
+    .is_err());
+
+    // CRLF injection rejection.
+    assert!(validate_header_pair("X-Test", "ok\r\nInjected: yes").is_err());
+    assert!(validate_header_pair("Bad Header", "ok").is_err());
+    assert!(validate_header_pair("Mcp-Session-Id", "sess-123").is_ok());
+
+    // SSE parsing (comment + multiline data + event + id).
+    let sse = b": keepalive\nevent: message\nid: 7\ndata: {\"a\":\ndata: 1}\n\n";
+    let mut reader = std::io::BufReader::new(&sse[..]);
+    let ev = read_next_sse_event(&mut reader).unwrap().unwrap();
+    assert_eq!(ev.event.as_deref(), Some("message"));
+    assert_eq!(ev.id.as_deref(), Some("7"));
+    assert_eq!(ev.data, "{\"a\":\n1}");
+    assert!(read_next_sse_event(&mut reader).unwrap().is_none());
+}
+
+#[test]
+fn http_meta_redaction_and_v1_cassette_backwards_compat() {
+    use agentvcr::cassette::HttpMeta;
+    use std::collections::BTreeMap;
+
+    // v0.1.0 frame JSON without `http` field deserializes cleanly.
+    let v1_json = r#"{"seq":1,"ts_ms":0,"dir":"c2s","latency_ms":null,"msg":{"jsonrpc":"2.0","id":1,"method":"ping"},"redacted":false}"#;
+    let frame: Frame = serde_json::from_str(v1_json).unwrap();
+    assert!(frame.http.is_none());
+    let reserialized = serde_json::to_string(&frame).unwrap();
+    assert!(!reserialized.contains("\"http\""));
+
+    let redactor = Redactor::new(&[]).unwrap();
+    let mut headers = BTreeMap::new();
+    headers.insert("authorization".into(), "Bearer sk-proj-abc123456789".into());
+    headers.insert("x-api-key".into(), "plain-key".into());
+    headers.insert("x-auth-token".into(), "auth-secret".into());
+    headers.insert("cookie".into(), "sid=xyz".into());
+    headers.insert("x-custom".into(), "safe".into());
+    let mut meta = HttpMeta {
+        method: Some("POST".into()),
+        path: Some("/mcp?token=secret123".into()),
+        headers,
+        ..Default::default()
+    };
+    let hits = redactor.redact_http_meta(&mut meta);
+    assert!(hits >= 5);
+    assert!(!redactor.contains_secret_in_http_meta(&meta));
+    assert_eq!(meta.headers["authorization"], "[REDACTED:authorization]");
+    assert_eq!(meta.headers["x-api-key"], "[REDACTED:x_api_key]");
+    assert_eq!(meta.headers["x-auth-token"], "[REDACTED:x_auth_token]");
+    assert_eq!(meta.headers["cookie"], "[REDACTED:cookie]");
+    assert_eq!(meta.headers["x-custom"], "safe");
+    assert!(!meta.path.as_deref().unwrap().contains("secret123"));
+}
+
+#[test]
+fn audit_regressions_p0_sse_redaction_and_p1_p2_http_hardening() {
+    use agentvcr::cassette::HttpMeta;
+    use agentvcr::http_proto::{
+        parse_framing, write_http_request, write_http_response, ActiveConnGuard, UpstreamUrl,
+        MAX_CONCURRENT_CONNS,
+    };
+    use agentvcr::redact::count_redacted_markers_in_http;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    // P0: sse_event and sse_id must be redacted, checked, and counted.
+    let redactor = Redactor::new(&[]).unwrap();
+    let mut meta = HttpMeta {
+        sse: true,
+        sse_event: Some("event-sk-proj-1234567890abcdef".into()),
+        sse_id: Some("ghp_1234567890abcdef123456".into()),
+        path: Some(
+            "/mcp?api-key=k1&password=p1&client_secret=c1&refresh_token=r1&auth_token=a1".into(),
+        ),
+        ..Default::default()
+    };
+    assert!(redactor.contains_secret_in_http_meta(&meta));
+    let hits = redactor.redact_http_meta(&mut meta);
+    assert!(hits >= 7, "expected >=7 hits, got {hits}");
+    assert!(!redactor.contains_secret_in_http_meta(&meta));
+    assert!(!meta.sse_event.as_deref().unwrap().contains("sk-proj-"));
+    assert!(!meta.sse_id.as_deref().unwrap().contains("ghp_"));
+    assert!(count_redacted_markers_in_http(&meta) >= 7);
+
+    // P1: UpstreamUrl::parse rejects ?query and #fragment and never echoes raw secrets.
+    let err_q = UpstreamUrl::parse("http://127.0.0.1:8080/mcp?token=topsecret999").unwrap_err();
+    assert!(!err_q.to_string().contains("topsecret999"));
+    let err_f = UpstreamUrl::parse("http://127.0.0.1:8080/mcp#fragsecret").unwrap_err();
+    assert!(!err_f.to_string().contains("fragsecret"));
+    let err_u = UpstreamUrl::parse("http://alice:superpass@127.0.0.1:8080").unwrap_err();
+    assert!(!err_u.to_string().contains("superpass"));
+
+    // P1/P2: empty Transfer-Encoding rejected; 204/1xx omit Content-Length; GET/DELETE omit CL: 0.
+    assert!(parse_framing(&[("Transfer-Encoding".into(), " , ".into())], false).is_err());
+
+    let mut resp_204 = Vec::new();
+    write_http_response(&mut resp_204, 204, &[], b"").unwrap();
+    let resp_204_str = String::from_utf8(resp_204).unwrap();
+    assert!(!resp_204_str.to_ascii_lowercase().contains("content-length"));
+
+    let mut resp_100 = Vec::new();
+    write_http_response(&mut resp_100, 100, &[], b"").unwrap();
+    let resp_100_str = String::from_utf8(resp_100).unwrap();
+    assert!(!resp_100_str.to_ascii_lowercase().contains("content-length"));
+
+    let mut req_get = Vec::new();
+    write_http_request(&mut req_get, "GET", "/mcp", &[], b"").unwrap();
+    let req_get_str = String::from_utf8(req_get).unwrap();
+    assert!(!req_get_str.to_ascii_lowercase().contains("content-length"));
+
+    // P1: ActiveConnGuard enforces MAX_CONCURRENT_CONNS and releases on drop.
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut guards = Vec::with_capacity(MAX_CONCURRENT_CONNS);
+    for _ in 0..MAX_CONCURRENT_CONNS {
+        guards.push(ActiveConnGuard::try_acquire(&counter).expect("should acquire"));
+    }
+    assert!(ActiveConnGuard::try_acquire(&counter).is_none());
+    guards.pop();
+    assert!(ActiveConnGuard::try_acquire(&counter).is_some());
 }

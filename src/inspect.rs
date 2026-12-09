@@ -8,13 +8,15 @@ use crate::cassette::{
     has_error, percentile_u64, read_cassette, rpc_method, tool_name, Direction, Frame,
 };
 use crate::error::VcrError;
-use crate::redact::count_redacted_markers;
+use crate::redact::{count_redacted_markers, count_redacted_markers_in_http};
 
 #[derive(Debug, Serialize)]
 pub struct InspectReport {
     pub total_frames: usize,
     pub c2s_frames: usize,
     pub s2c_frames: usize,
+    pub http_frames: usize,
+    pub sse_events: usize,
     pub methods: BTreeMap<String, usize>,
     pub tools: BTreeMap<String, usize>,
     pub error_count: usize,
@@ -31,6 +33,7 @@ pub fn run(path: &Path) -> Result<InspectReport, VcrError> {
 
 pub fn summarize(frames: &[Frame]) -> InspectReport {
     let (mut c2s_frames, mut s2c_frames, mut error_count) = (0, 0, 0);
+    let (mut http_frames, mut sse_events) = (0, 0);
     let (mut redacted_frames, mut redacted_secrets) = (0, 0);
     let (mut methods, mut tools) = (BTreeMap::new(), BTreeMap::new());
     let (mut latencies, mut min_ts, mut max_ts) = (Vec::new(), u64::MAX, 0u64);
@@ -39,6 +42,11 @@ pub fn summarize(frames: &[Frame]) -> InspectReport {
         max_ts = max_ts.max(f.ts_ms);
         redacted_frames += usize::from(f.redacted);
         redacted_secrets += count_redacted_markers(&f.msg);
+        if let Some(http) = &f.http {
+            http_frames += 1;
+            sse_events += usize::from(http.sse);
+            redacted_secrets += count_redacted_markers_in_http(http);
+        }
         match f.dir {
             Direction::C2s => {
                 c2s_frames += 1;
@@ -61,6 +69,8 @@ pub fn summarize(frames: &[Frame]) -> InspectReport {
         total_frames: frames.len(),
         c2s_frames,
         s2c_frames,
+        http_frames,
+        sse_events,
         methods,
         tools,
         error_count,
@@ -83,6 +93,13 @@ pub fn format_human(r: &InspectReport) -> String {
         r.total_frames, r.c2s_frames, r.s2c_frames, r.duration_ms,
         ms(r.latency_p50_ms), ms(r.latency_p95_ms), r.error_count, r.redacted_secrets, r.redacted_frames
     );
+    if r.http_frames > 0 {
+        let _ = writeln!(
+            out,
+            "Transport: HTTP ({} frame(s), {} SSE event(s))",
+            r.http_frames, r.sse_events
+        );
+    }
     for (title, map) in [("Methods", &r.methods), ("Tools (tools/call)", &r.tools)] {
         if !map.is_empty() {
             let _ = writeln!(out, "{title}:");
