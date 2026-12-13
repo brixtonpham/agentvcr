@@ -64,6 +64,79 @@ jobs:
       - name: Verify MSRV compilation and tests
         run: cargo test --locked --all-targets
 
+  action-e2e:
+    name: GitHub Action E2E
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build local agentvcr binary
+        run: cargo build --locked
+      - name: Create fixture cassettes
+        shell: bash
+        run: |
+          mkdir -p /tmp/agentvcr-ci-fixtures
+          cat > /tmp/agentvcr-ci-fixtures/base.jsonl <<'EOF'
+          {"seq":1,"ts_ms":0,"dir":"c2s","msg":{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"q":"rust"}}},"redacted":false}
+          {"seq":2,"ts_ms":12,"dir":"s2c","latency_ms":12,"msg":{"jsonrpc":"2.0","id":1,"result":{"ok":true}},"redacted":false}
+          EOF
+          cp /tmp/agentvcr-ci-fixtures/base.jsonl /tmp/agentvcr-ci-fixtures/head_ok.jsonl
+          cat > /tmp/agentvcr-ci-fixtures/head_drift.jsonl <<'EOF'
+          {"seq":1,"ts_ms":0,"dir":"c2s","msg":{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"q":"<script>alert(1)</script>"}}},"redacted":false}
+          {"seq":2,"ts_ms":18,"dir":"s2c","latency_ms":18,"msg":{"jsonrpc":"2.0","id":1,"result":{"ok":true}},"redacted":false}
+          EOF
+      - name: Action E2E — equivalent diff with HTML report
+        id: diff_ok
+        uses: ./
+        with:
+          binary-path: target/debug/agentvcr
+          command: diff
+          base: /tmp/agentvcr-ci-fixtures/base.jsonl
+          head: /tmp/agentvcr-ci-fixtures/head_ok.jsonl
+          html-report: /tmp/agentvcr-ci-fixtures/ok.html
+      - name: Action E2E — regressed diff with XSS payload (non-failing check)
+        id: diff_drift
+        uses: ./
+        with:
+          binary-path: target/debug/agentvcr
+          command: diff
+          base: /tmp/agentvcr-ci-fixtures/base.jsonl
+          head: /tmp/agentvcr-ci-fixtures/head_drift.jsonl
+          html-report: /tmp/agentvcr-ci-fixtures/drift.html
+          fail-on-regression: "false"
+      - name: Action E2E — inspect
+        uses: ./
+        with:
+          binary-path: target/debug/agentvcr
+          command: inspect
+          cassette: /tmp/agentvcr-ci-fixtures/base.jsonl
+      - name: Action E2E — scrub
+        uses: ./
+        with:
+          binary-path: target/debug/agentvcr
+          command: scrub
+          cassette: /tmp/agentvcr-ci-fixtures/base.jsonl
+      - name: Verify action outputs and HTML XSS escaping
+        shell: bash
+        env:
+          OK_CODE: ${{ steps.diff_ok.outputs.exit-code }}
+          OK_EQ: ${{ steps.diff_ok.outputs.equivalent }}
+          DRIFT_CODE: ${{ steps.diff_drift.outputs.exit-code }}
+          DRIFT_EQ: ${{ steps.diff_drift.outputs.equivalent }}
+        run: |
+          set -euo pipefail
+          test "$OK_CODE" = "0"
+          test "$OK_EQ" = "true"
+          test "$DRIFT_CODE" = "1"
+          test "$DRIFT_EQ" = "false"
+          test -s /tmp/agentvcr-ci-fixtures/ok.html
+          test -s /tmp/agentvcr-ci-fixtures/drift.html
+          ! grep -q "<script>alert(1)</script>" /tmp/agentvcr-ci-fixtures/drift.html
+          grep -q "&lt;script&gt;alert(1)&lt;/script&gt;" /tmp/agentvcr-ci-fixtures/drift.html
+
   guard:
     name: Attribution Guard
     runs-on: ubuntu-latest

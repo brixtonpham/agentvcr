@@ -26,11 +26,19 @@ Pure `std` Rust (`#![forbid(unsafe_code)]`, zero async runtime, 5 direct depende
 
 ## Install
 
-Download a prebuilt binary for Linux, macOS, or Windows from [GitHub Releases (`v0.2.0`)](https://github.com/brixtonpham/agentvcr/releases/tag/v0.2.0), or build from source:
-
-```sh
-cargo install --path .
-```
+- **mise** (prebuilt GitHub Release binary):
+  ```sh
+  mise use github:brixtonpham/agentvcr
+  ```
+- **GitHub Releases** (Linux, macOS, Windows with `SHA256SUMS.txt`): download from [GitHub Releases (`v0.3.0`)](https://github.com/brixtonpham/agentvcr/releases/tag/v0.3.0).
+- **Homebrew** (formula template in [`Formula/agentvcr.rb`](Formula/agentvcr.rb); populate SHA256 values from `SHA256SUMS.txt` after release):
+  ```sh
+  brew install --formula Formula/agentvcr.rb
+  ```
+- **Cargo** (crates.io / source):
+  ```sh
+  cargo install agentvcr
+  ```
 
 ## Quick Start
 
@@ -108,9 +116,27 @@ Compare a baseline cassette against a candidate run. Ignores nondeterministic JS
 ```sh
 agentvcr diff fixtures/base.jsonl out/head.jsonl --latency-threshold-pct 25
 agentvcr diff fixtures/base.jsonl out/head.jsonl --json
+agentvcr diff fixtures/base.jsonl out/head.jsonl --html out/diff.html
+agentvcr diff fixtures/base.jsonl out/head.jsonl --format html > out/diff.html
 ```
 
-Exit codes: `0` when semantically equivalent, `1` on regression, `2` on CLI/parse error.
+`--html <OUT_HTML>` writes a self-contained, zero-JS, zero-external-asset HTML trajectory diff report (dark/light theme, strict HTML escaping on all cassette fields, CSP `default-src 'none'`) while printing the human summary to stdout and preserving exit codes (`0` equivalent, `1` regression, `2` CLI/parse error).
+
+### 3b. Reusable GitHub Action (`uses: brixtonpham/agentvcr@v0.3.0`)
+
+Drop the composite action into any workflow to download a SHA256-verified `agentvcr` release binary, run `diff`, `inspect`, or `scrub`, emit a Markdown Step Summary, and optionally upload the HTML trajectory diff report as a workflow artifact:
+
+```yaml
+- name: MCP trajectory regression check
+  uses: brixtonpham/agentvcr@v0.3.0
+  with:
+    command: diff
+    base: fixtures/base.jsonl
+    head: out/head.jsonl
+    latency-threshold-pct: "25"
+    html-report: out/agentvcr-diff.html
+    upload-artifact: "true"
+```
 
 ### 4. Inspect a cassette
 
@@ -171,10 +197,10 @@ Drop-in, zero-dependency helpers spawn `agentvcr replay-http` on an ephemeral lo
   run: agentvcr diff fixtures/baseline.jsonl out/candidate.jsonl --latency-threshold-pct 25
 ```
 
-## Scope (`v0.2.0`)
+## Scope (`v0.3.0`)
 
-- Supported: newline-delimited JSON-RPC 2.0 over `stdio` (including batch arrays and bidirectional server requests) AND Streamable HTTP/1.1 + `text/event-stream` SSE MCP transport (`POST`, `GET`, `DELETE`, `Content-Length`, `Transfer-Encoding: chunked`, `Mcp-Session-Id`, strict anti-smuggling framing checks).
-- Out of scope in `v0.2.0`: native TLS (`https://`) termination (terminate TLS locally in front of `http://` upstream) and HTTP/2.
+- Supported: newline-delimited JSON-RPC 2.0 over `stdio` (including batch arrays and bidirectional server requests), Streamable HTTP/1.1 + `text/event-stream` SSE MCP transport (`POST`, `GET`, `DELETE`, `Content-Length`, `Transfer-Encoding: chunked`, `Mcp-Session-Id`, strict anti-smuggling framing checks), zero-JS HTML trajectory diff reports (`--html` / `--format html`), and the reusable composite GitHub Action (`action.yml`).
+- Out of scope in `v0.3.0`: native TLS (`https://`) termination (terminate TLS locally in front of `http://` upstream) and HTTP/2.
 
 ## Development
 

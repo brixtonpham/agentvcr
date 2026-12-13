@@ -1,0 +1,279 @@
+name: "agentvcr MCP Cassette CI"
+description: "Run offline MCP cassette diff, inspect, or scrub checks with SHA256-verified agentvcr binaries, Step Summary, and optional HTML report artifact"
+author: "Brixton Pham"
+
+branding:
+  icon: "film"
+  color: "green"
+
+inputs:
+  version:
+    description: "Release tag of agentvcr to download (e.g. v0.3.0). Ignored if binary-path is provided."
+    required: false
+    default: "v0.3.0"
+  binary-path:
+    description: "Optional path to a pre-built agentvcr executable (skips release download)."
+    required: false
+    default: ""
+  command:
+    description: "Subcommand to run: diff, inspect, or scrub."
+    required: false
+    default: "diff"
+  base:
+    description: "Base cassette JSONL path (required when command is diff)."
+    required: false
+    default: ""
+  head:
+    description: "Head cassette JSONL path (required when command is diff)."
+    required: false
+    default: ""
+  cassette:
+    description: "Cassette JSONL path (required when command is inspect or scrub)."
+    required: false
+    default: ""
+  latency-threshold-pct:
+    description: "Optional latency regression threshold percent for diff (e.g. 25)."
+    required: false
+    default: ""
+  html-report:
+    description: "Optional output path for the zero-JS HTML trajectory diff report (diff only)."
+    required: false
+    default: ""
+  upload-artifact:
+    description: "Upload html-report as a GitHub Actions artifact (true/false)."
+    required: false
+    default: "false"
+  artifact-name:
+    description: "Artifact name when upload-artifact is true."
+    required: false
+    default: "agentvcr-diff-report"
+  fail-on-regression:
+    description: "Fail the action when diff detects a regression (true/false)."
+    required: false
+    default: "true"
+
+outputs:
+  exit-code:
+    description: "Numeric exit code returned by agentvcr (0 = pass, 1 = regression, 2 = error)."
+    value: ${{ steps.run.outputs.exit-code }}
+  equivalent:
+    description: "Whether diff reported equivalent trajectories (true/false; empty for non-diff commands)."
+    value: ${{ steps.run.outputs.equivalent }}
+  html-report:
+    description: "Path to the generated HTML diff report, if html-report input was set."
+    value: ${{ steps.run.outputs.html-report }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve and verify agentvcr binary
+      id: install
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_BINARY_PATH: ${{ inputs.binary-path }}
+        RUNNER_TEMP_DIR: ${{ runner.temp }}
+      run: |
+        set -euo pipefail
+
+        if [ -n "$INPUT_BINARY_PATH" ]; then
+          if [[ "$INPUT_BINARY_PATH" == *$'\n'* ]] || [[ "$INPUT_BINARY_PATH" == *$'\r'* ]]; then
+            echo "::error::Invalid binary-path: must not contain newline characters"
+            exit 2
+          fi
+          if [ ! -f "$INPUT_BINARY_PATH" ] || [ ! -x "$INPUT_BINARY_PATH" ]; then
+            echo "::error::Provided binary-path is not an executable file: $INPUT_BINARY_PATH"
+            exit 2
+          fi
+          echo "bin=$(cd "$(dirname "$INPUT_BINARY_PATH")" && pwd)/$(basename "$INPUT_BINARY_PATH")" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        if ! [[ "$INPUT_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+          echo "::error::Invalid version tag format: $INPUT_VERSION"
+          exit 2
+        fi
+
+        os_name="$(uname -s)"
+        arch_name="$(uname -m)"
+        case "$os_name:$arch_name" in
+          Linux:x86_64) target="x86_64-unknown-linux-gnu"; ext="tar.gz"; bin_name="agentvcr" ;;
+          Linux:aarch64|Linux:arm64) target="aarch64-unknown-linux-gnu"; ext="tar.gz"; bin_name="agentvcr" ;;
+          Darwin:arm64) target="aarch64-apple-darwin"; ext="tar.gz"; bin_name="agentvcr" ;;
+          Darwin:x86_64) target="x86_64-apple-darwin"; ext="tar.gz"; bin_name="agentvcr" ;;
+          MINGW*:x86_64|MSYS*:x86_64|CYGWIN*:x86_64) target="x86_64-pc-windows-msvc"; ext="zip"; bin_name="agentvcr.exe" ;;
+          *)
+            echo "::error::Unsupported runner platform: ${os_name}/${arch_name}"
+            exit 2
+            ;;
+        esac
+
+        archive="agentvcr-${INPUT_VERSION}-${target}.${ext}"
+        base_url="https://github.com/brixtonpham/agentvcr/releases/download/${INPUT_VERSION}"
+        work_dir="${RUNNER_TEMP_DIR}/agentvcr-${INPUT_VERSION}-${target}"
+        mkdir -p "$work_dir"
+
+        curl -fsSL --retry 3 --retry-delay 2 "${base_url}/${archive}" -o "${work_dir}/${archive}"
+        curl -fsSL --retry 3 --retry-delay 2 "${base_url}/SHA256SUMS.txt" -o "${work_dir}/SHA256SUMS.txt"
+
+        expected_line="$(tr -d '\r' < "${work_dir}/SHA256SUMS.txt" | awk -v f="$archive" '$1 ~ /^[0-9a-fA-F]{64}$/ && $2 == f { print $1 "  " $2; exit }')"
+        if [ -z "$expected_line" ]; then
+          echo "::error::Archive ${archive} not found in SHA256SUMS.txt"
+          exit 2
+        fi
+        printf '%s\n' "$expected_line" > "${work_dir}/expected.sha256"
+
+        if command -v sha256sum >/dev/null 2>&1; then
+          (cd "$work_dir" && sha256sum -c expected.sha256)
+        elif command -v shasum >/dev/null 2>&1; then
+          (cd "$work_dir" && shasum -a 256 -c expected.sha256)
+        else
+          echo "::error::Neither sha256sum nor shasum found to verify archive checksum"
+          exit 2
+        fi
+
+        if [ "$ext" = "tar.gz" ]; then
+          tar -xzf "${work_dir}/${archive}" -C "$work_dir"
+        else
+          unzip -qo "${work_dir}/${archive}" -d "$work_dir"
+        fi
+
+        chmod +x "${work_dir}/${bin_name}"
+        echo "bin=${work_dir}/${bin_name}" >> "$GITHUB_OUTPUT"
+
+    - name: Run agentvcr and write Step Summary
+      id: run
+      shell: bash
+      env:
+        AGENTVCR_BIN: ${{ steps.install.outputs.bin }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_HEAD: ${{ inputs.head }}
+        INPUT_CASSETTE: ${{ inputs.cassette }}
+        INPUT_THRESHOLD: ${{ inputs.latency-threshold-pct }}
+        INPUT_HTML_REPORT: ${{ inputs.html-report }}
+        RUNNER_TEMP_DIR: ${{ runner.temp }}
+      run: |
+        set -uo pipefail
+        if [[ "$INPUT_HTML_REPORT" == *$'\n'* ]] || [[ "$INPUT_HTML_REPORT" == *$'\r'* ]]; then
+          echo "::error::Invalid html-report path: must not contain newline characters"
+          exit 2
+        fi
+        out_log="${RUNNER_TEMP_DIR}/agentvcr-output.txt"
+        equivalent=""
+        html_out=""
+        exit_code=0
+
+        case "$INPUT_COMMAND" in
+          diff)
+            if [ -z "$INPUT_BASE" ] || [ -z "$INPUT_HEAD" ]; then
+              echo "::error::Inputs 'base' and 'head' are required when command is 'diff'"
+              exit 2
+            fi
+            args=("diff" "$INPUT_BASE" "$INPUT_HEAD")
+            if [ -n "$INPUT_THRESHOLD" ]; then
+              args+=("--latency-threshold-pct" "$INPUT_THRESHOLD")
+            fi
+            if [ -n "$INPUT_HTML_REPORT" ]; then
+              args+=("--html" "$INPUT_HTML_REPORT")
+              html_out="$INPUT_HTML_REPORT"
+            fi
+            "$AGENTVCR_BIN" "${args[@]}" >"$out_log" 2>&1
+            exit_code=$?
+            if [ "$exit_code" -eq 0 ]; then
+              equivalent="true"
+            elif [ "$exit_code" -eq 1 ]; then
+              equivalent="false"
+            fi
+            ;;
+          inspect)
+            if [ -z "$INPUT_CASSETTE" ]; then
+              echo "::error::Input 'cassette' is required when command is 'inspect'"
+              exit 2
+            fi
+            "$AGENTVCR_BIN" inspect "$INPUT_CASSETTE" >"$out_log" 2>&1
+            exit_code=$?
+            ;;
+          scrub)
+            if [ -z "$INPUT_CASSETTE" ]; then
+              echo "::error::Input 'cassette' is required when command is 'scrub'"
+              exit 2
+            fi
+            scrub_tmp="${RUNNER_TEMP_DIR}/agentvcr-scrub-check.jsonl"
+            "$AGENTVCR_BIN" scrub "$INPUT_CASSETTE" -o "$scrub_tmp" >"$out_log" 2>&1
+            exit_code=$?
+            rm -f "$scrub_tmp"
+            ;;
+          *)
+            echo "::error::Unsupported command: $INPUT_COMMAND (expected diff, inspect, or scrub)"
+            exit 2
+            ;;
+        esac
+
+        cat "$out_log"
+
+        if [ -n "$html_out" ] && [ ! -f "$html_out" ]; then
+          html_out=""
+        fi
+
+        summary_excerpt="${RUNNER_TEMP_DIR}/agentvcr-summary-excerpt.txt"
+        head -c 65536 "$out_log" > "$summary_excerpt"
+        fence='~~~~'
+        while grep -Fq "$fence" "$summary_excerpt"; do
+          fence="${fence}~"
+        done
+
+        {
+          echo "### agentvcr (\`${INPUT_COMMAND}\`)"
+          echo ""
+          if [ "$exit_code" -eq 0 ]; then
+            echo "**Status:** PASS (exit 0)"
+          elif [ "$exit_code" -eq 1 ]; then
+            echo "**Status:** REGRESSION DETECTED (exit 1)"
+          else
+            echo "**Status:** ERROR (exit ${exit_code})"
+          fi
+          echo ""
+          echo "${fence}text"
+          cat "$summary_excerpt"
+          if [ "$(wc -c < "$out_log")" -gt 65536 ]; then
+            echo ""
+            echo "... (truncated to 64 KiB)"
+          fi
+          echo "${fence}"
+          if [ -n "$html_out" ]; then
+            echo ""
+            echo "HTML diff report written."
+          fi
+        } >> "$GITHUB_STEP_SUMMARY"
+
+        echo "exit-code=${exit_code}" >> "$GITHUB_OUTPUT"
+        echo "equivalent=${equivalent}" >> "$GITHUB_OUTPUT"
+        echo "html-report=${html_out}" >> "$GITHUB_OUTPUT"
+
+    - name: Upload HTML diff report artifact
+      if: always() && inputs.upload-artifact == 'true' && inputs.html-report != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ inputs.html-report }}
+        if-no-files-found: warn
+
+    - name: Enforce exit status
+      shell: bash
+      env:
+        EXIT_CODE: ${{ steps.run.outputs.exit-code }}
+        FAIL_ON_REGRESSION: ${{ inputs.fail-on-regression }}
+      run: |
+        set -euo pipefail
+        if [ "$FAIL_ON_REGRESSION" != "true" ] && [ "$FAIL_ON_REGRESSION" != "false" ]; then
+          echo "::error::fail-on-regression must be 'true' or 'false', got: $FAIL_ON_REGRESSION"
+          exit 2
+        fi
+        if [ "$EXIT_CODE" -eq 0 ]; then
+          exit 0
+        fi
+        if [ "$EXIT_CODE" -eq 1 ] && [ "$FAIL_ON_REGRESSION" = "false" ]; then
+          exit 0
+        fi
+        exit "$EXIT_CODE"

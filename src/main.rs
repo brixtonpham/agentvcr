@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 use agentvcr::error::VcrError;
 use agentvcr::fault::{ErrorFault, FaultConfig};
@@ -22,6 +22,13 @@ use agentvcr::{diff, inspect, record, record_http, replay, replay_http, scrub};
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+enum DiffFormat {
+    Text,
+    Json,
+    Html,
 }
 
 #[derive(Subcommand)]
@@ -93,8 +100,12 @@ enum Commands {
     Diff {
         base: PathBuf,
         head: PathBuf,
-        #[arg(long = "json")]
+        #[arg(long = "json", conflicts_with = "format")]
         json: bool,
+        #[arg(long = "format", value_enum)]
+        format: Option<DiffFormat>,
+        #[arg(long = "html", value_name = "OUT_HTML")]
+        html: Option<PathBuf>,
         #[arg(long = "latency-threshold-pct")]
         latency_threshold_pct: Option<f64>,
     },
@@ -208,6 +219,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, VcrError> {
             base,
             head,
             json,
+            format,
+            html,
             latency_threshold_pct,
         } => {
             if let Some(pct) = latency_threshold_pct {
@@ -218,7 +231,26 @@ fn dispatch(cli: Cli) -> Result<ExitCode, VcrError> {
                 }
             }
             let report = diff::run(&base, &head, latency_threshold_pct)?;
-            print_report(&report, json, diff::format_human)?;
+            let base_label = base.display().to_string();
+            let head_label = head.display().to_string();
+
+            if let Some(html_path) = html {
+                let html_doc = diff::format_html(&report, &base_label, &head_label);
+                write_file_atomic(&html_path, html_doc.as_bytes())?;
+            }
+
+            let eff_format = match (json, format) {
+                (true, _) => DiffFormat::Json,
+                (false, Some(f)) => f,
+                (false, None) => DiffFormat::Text,
+            };
+            match eff_format {
+                DiffFormat::Text => print!("{}", diff::format_human(&report)),
+                DiffFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+                DiffFormat::Html => {
+                    print!("{}", diff::format_html(&report, &base_label, &head_label));
+                }
+            }
             Ok(if report.equivalent {
                 ExitCode::SUCCESS
             } else {
@@ -254,6 +286,51 @@ fn print_report<T: serde::Serialize>(
         println!("{}", serde_json::to_string_pretty(r)?);
     } else {
         print!("{}", human(r));
+    }
+    Ok(())
+}
+
+fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), VcrError> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| {
+            VcrError::InvalidArg(format!("Invalid output file path: {}", path.display()))
+        })?;
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{file_name}.tmp.{}.{nanos}.{seq}", std::process::id());
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    drop(file);
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
     }
     Ok(())
 }
