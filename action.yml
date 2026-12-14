@@ -154,6 +154,7 @@ runs:
         INPUT_HTML_REPORT: ${{ inputs.html-report }}
         RUNNER_TEMP_DIR: ${{ runner.temp }}
       run: |
+        set +e
         set -uo pipefail
         if [[ "$INPUT_HTML_REPORT" == *$'\n'* ]] || [[ "$INPUT_HTML_REPORT" == *$'\r'* ]]; then
           echo "::error::Invalid html-report path: must not contain newline characters"
