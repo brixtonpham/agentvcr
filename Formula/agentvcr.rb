@@ -10,20 +10,20 @@ class Agentvcr < Formula
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/brixtonpham/agentvcr/releases/download/v#{version}/agentvcr-v#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "REPLACE_WITH_AARCH64_APPLE_DARWIN_SHA256"
+      sha256 "195dbf923a6eeeb78c6f46931e0e3de088399547e8b6531b30f09820879077d0"
     else
       url "https://github.com/brixtonpham/agentvcr/releases/download/v#{version}/agentvcr-v#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "REPLACE_WITH_X86_64_APPLE_DARWIN_SHA256"
+      sha256 "bb65e334f4344d13a427841df64851aa8b8c990e1abf47e3d763fd4173c934be"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/brixtonpham/agentvcr/releases/download/v#{version}/agentvcr-v#{version}-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "REPLACE_WITH_AARCH64_UNKNOWN_LINUX_GNU_SHA256"
+      sha256 "d6889da5213edc008d6b15a9fdb9b5d7ce0234a9c20042b82a6617b2766a627d"
     else
       url "https://github.com/brixtonpham/agentvcr/releases/download/v#{version}/agentvcr-v#{version}-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "REPLACE_WITH_X86_64_UNKNOWN_LINUX_GNU_SHA256"
+      sha256 "e7c507f975a35afe2a775d31af6982343ac20b45831a0ee32d1a8ef4edf6dda8"
     end
   end
 
